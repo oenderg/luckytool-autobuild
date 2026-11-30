@@ -1,0 +1,224 @@
+name: Build upstream
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Build even if upstream has not changed
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: autobuild
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: luckyzyx/LuckyTool
+  UPSTREAM_BRANCH: main
+  # Upstream changes that only touch these paths do not trigger a build.
+  SKIP_PATHS: '^(docs/|skills/|\.github/|assets/|README[^/]*$|LICENSE)'
+  KEEP_RELEASES: 3
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.decide.outputs.build }}
+      sha: ${{ steps.decide.outputs.sha }}
+      prev: ${{ steps.decide.outputs.prev }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Compare upstream with the last build
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force || 'false' }}
+        run: |
+          set -euo pipefail
+          sha=$(git ls-remote "https://github.com/$UPSTREAM.git" "refs/heads/$UPSTREAM_BRANCH" | cut -f1)
+          [ -n "$sha" ] || { echo "::error::$UPSTREAM $UPSTREAM_BRANCH not found"; exit 1; }
+          prev=$(cat state/last-built-sha 2>/dev/null || true)
+          build=false
+          if [ "$FORCE" = true ] || [ -z "$prev" ]; then
+            build=true
+          elif [ "$sha" != "$prev" ]; then
+            files=$(gh api "repos/$UPSTREAM/compare/$prev...$sha" --jq '.files[].filename' || echo "(compare failed)")
+            if printf '%s\n' "$files" | grep -Evq "$SKIP_PATHS"; then
+              build=true
+            else
+              echo "Only docs/meta files changed since ${prev:0:7}; skipping."
+            fi
+          fi
+          echo "upstream=${sha:0:7} last-built=${prev:0:7} build=$build"
+          { echo "build=$build"; echo "sha=$sha"; echo "prev=$prev"; } >> "$GITHUB_OUTPUT"
+
+      # GitHub turns off scheduled workflows in public repos after 60 days without commits.
+      - name: Keep the schedule alive
+        if: github.event_name == 'schedule'
+        run: |
+          set -euo pipefail
+          age=$(( $(date +%s) - $(git log -1 --format=%ct) ))
+          if [ "$age" -gt $((45 * 86400)) ]; then
+            date -u +%Y-%m-%dT%H:%M:%SZ > state/heartbeat
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add state/heartbeat
+            git commit -m "Keep scheduled builds enabled"
+            git push
+          fi
+
+  build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      SHA: ${{ needs.check.outputs.sha }}
+      PREV: ${{ needs.check.outputs.prev }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: ci
+
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: ${{ env.SHA }}
+          path: src
+          persist-credentials: false
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: gradle/actions/setup-gradle@v6
+
+      - name: Signing key and obfuscation dictionary
+        working-directory: src
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$KEYSTORE_PASSWORD" ] || [ -z "$KEY_ALIAS" ] || [ -z "$KEY_PASSWORD" ]; then
+            echo "::error::Signing secrets are missing. Run scripts/setup-signing.sh once."
+            exit 1
+          fi
+          mkdir -p keystore
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > keystore/ci.jks
+          {
+            echo "storeFile=$PWD/keystore/ci.jks"
+            echo "storePassword=$KEYSTORE_PASSWORD"
+            echo "keyAlias=$KEY_ALIAS"
+            echo "keyPassword=$KEY_PASSWORD"
+          } > keystore/keystore.properties
+          # app/proguard-rules.pro reads its R8 name dictionary from keystore/, which is not in git.
+          python3 - > keystore/proguard-custom.txt <<'PY'
+          import itertools, string
+          keywords = {"do", "if", "for", "int", "new", "try"}
+          for n in (2, 3):
+              for t in itertools.product(string.ascii_lowercase, repeat=n):
+                  if (w := "".join(t)) not in keywords:
+                      print(w)
+          PY
+
+      - name: Mark the version as a CI build
+        working-directory: src
+        run: |
+          set -euo pipefail
+          sed -i -E "s/(versionName = \")([^\"]+)(\")/\1\2-ci.${SHA:0:7}\3/" app/build.gradle.kts
+          grep -q "ci.${SHA:0:7}" app/build.gradle.kts || echo "::warning::versionName pattern not found; version is unmarked"
+
+      - name: Build release APK
+        working-directory: src
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease
+
+      - name: Collect APK
+        id: apk
+        run: |
+          set -euo pipefail
+          apk=$(find src/app/build/outputs/apk/release -name '*.apk' | head -n1)
+          [ -n "$apk" ] || { echo "::error::no APK found"; exit 1; }
+          name=$(basename "$apk")
+          # LuckyTool_v<versionName>(<versionCode>)_release.apk
+          vname=$(sed -nE 's/^LuckyTool_v(.+)\(([0-9]+)\)_release\.apk$/\1/p' <<<"$name")
+          vcode=$(sed -nE 's/^LuckyTool_v(.+)\(([0-9]+)\)_release\.apk$/\2/p' <<<"$name")
+          vname=${vname:-unknown}; vcode=${vcode:-0}
+          mkdir out
+          asset="out/LuckyTool-${vname}-${vcode}.apk"
+          cp "$apk" "$asset"
+          (cd out && sha256sum "$(basename "$asset")" > "$(basename "$asset").sha256")
+          { echo "asset=$asset"; echo "vname=$vname"; echo "vcode=$vcode"; echo "sum=$(cut -d' ' -f1 "$asset.sha256")"; } >> "$GITHUB_OUTPUT"
+
+      - name: Write release notes
+        env:
+          VNAME: ${{ steps.apk.outputs.vname }}
+          VCODE: ${{ steps.apk.outputs.vcode }}
+          SUM: ${{ steps.apk.outputs.sum }}
+        run: |
+          set -euo pipefail
+          {
+            echo "Unofficial automatic build of [$UPSTREAM](https://github.com/$UPSTREAM) \`$UPSTREAM_BRANCH\` at [\`${SHA:0:7}\`](https://github.com/$UPSTREAM/commit/$SHA). Not made or supported by luckyzyx."
+            echo
+            echo "- Version: \`$VNAME\` (versionCode $VCODE)"
+            echo "- Source: https://github.com/$UPSTREAM/tree/$SHA (GPL-3.0)"
+            echo "- SHA-256: \`$SUM\`"
+            echo "- Signed with this repo's own key: it installs over earlier builds from here. Switching from or to an official release needs an uninstall (export your settings first)."
+            echo
+            if [ -n "$PREV" ] && [ "$PREV" != "$SHA" ] && gh api "repos/$UPSTREAM/compare/$PREV...$SHA" > compare.json 2>/dev/null; then
+              echo "### Upstream changes since \`${PREV:0:7}\`"
+              echo
+              jq -r '.commits | reverse | .[] | "- [`\(.sha[0:7])`](\(.html_url)) \(.commit.message | split("\n")[0])"' compare.json
+              echo
+              echo "Full diff: https://github.com/$UPSTREAM/compare/$PREV...$SHA"
+            else
+              echo "### Latest upstream commits"
+              echo
+              gh api "repos/$UPSTREAM/commits?sha=$SHA&per_page=15" \
+                --jq '.[] | "- [`\(.sha[0:7])`](\(.html_url)) \(.commit.message | split("\n")[0])"'
+            fi
+          } > notes.md
+
+      - name: Publish prerelease
+        env:
+          ASSET: ${{ steps.apk.outputs.asset }}
+          VNAME: ${{ steps.apk.outputs.vname }}
+        run: |
+          set -euo pipefail
+          tag="ci-$(date -u +%Y%m%d-%H%M)-${SHA:0:7}"
+          gh release create "$tag" "$ASSET" "$ASSET.sha256" \
+            --repo "$GITHUB_REPOSITORY" --target "$(git -C ci rev-parse HEAD)" \
+            --prerelease --title "LuckyTool $VNAME" --notes-file notes.md
+
+      - name: Record the built commit
+        working-directory: ci
+        run: |
+          set -euo pipefail
+          echo "$SHA" > state/last-built-sha
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add state/last-built-sha
+          git diff --cached --quiet || git commit -m "Built upstream ${SHA:0:7}"
+          git push
+
+      - name: Keep only the newest prereleases
+        run: |
+          set -euo pipefail
+          gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName,isPrerelease,createdAt \
+            --jq "[.[] | select(.isPrerelease and (.tagName | startswith(\"ci-\")))] | sort_by(.createdAt) | reverse | .[$KEEP_RELEASES:] | .[].tagName" |
+            while read -r tag; do
+              echo "Deleting $tag"
+              gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes
+            done
