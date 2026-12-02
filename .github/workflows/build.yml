@@ -23,6 +23,11 @@ env:
   # Upstream changes that only touch these paths do not trigger a build.
   SKIP_PATHS: '^(docs/|skills/|\.github/|assets/|README[^/]*$|LICENSE)'
   KEEP_RELEASES: 3
+  # Upstream resolves com.highcapable.kavaref from mavenLocal first: the owner's KavaRef fork, published under the
+  # same 1.1.1 coordinates. Without it Gradle silently takes official 1.1.1 from Maven Central, whose *OrNull
+  # lookups throw on a missing member and abort whole hookers on ColorOS 17.
+  KAVAREF_REPO: luckyzyx/KavaRef
+  KAVAREF_REF: fork
 
 jobs:
   check:
@@ -101,6 +106,28 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v6
 
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ env.KAVAREF_REPO }}
+          ref: ${{ env.KAVAREF_REF }}
+          # Gradle names generated classes after this folder, so it must be a valid class name.
+          path: KavaRef
+          persist-credentials: false
+
+      - name: Publish the KavaRef fork to mavenLocal
+        id: kavaref
+        working-directory: KavaRef
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          ./gradlew :kavaref-core:publishToMavenLocal :kavaref-extension:publishToMavenLocal :kavaref-android:publishToMavenLocal
+          jar=$(find ~/.m2/repository/com/highcapable/kavaref/kavaref-core -name 'kavaref-core-*.jar' ! -name '*-sources.jar' ! -name '*-javadoc.jar' | head -n1)
+          [ -n "$jar" ] || { echo "::error::kavaref-core was not published to mavenLocal"; exit 1; }
+          # Only the fork exposes MemberScope.getConfiguration (used by its null-safe *OrNull).
+          javap -cp "$jar" 'com.highcapable.kavaref.KavaRef$MemberScope' | grep -q getConfiguration ||
+            { echo "::error::$KAVAREF_REPO@$KAVAREF_REF no longer looks like the null-safe fork"; exit 1; }
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
       - name: Signing key and obfuscation dictionary
         working-directory: src
         env:
@@ -167,6 +194,7 @@ jobs:
           VNAME: ${{ steps.apk.outputs.vname }}
           VCODE: ${{ steps.apk.outputs.vcode }}
           SUM: ${{ steps.apk.outputs.sum }}
+          KAVAREF_SHA: ${{ steps.kavaref.outputs.sha }}
         run: |
           set -euo pipefail
           {
@@ -175,6 +203,7 @@ jobs:
             echo "- Version: \`$VNAME\` (versionCode $VCODE)"
             echo "- Source: https://github.com/$UPSTREAM/tree/$SHA (GPL-3.0)"
             echo "- SHA-256: \`$SUM\`"
+            echo "- Built against [$KAVAREF_REPO](https://github.com/$KAVAREF_REPO) \`$KAVAREF_REF\` at [\`${KAVAREF_SHA:0:7}\`](https://github.com/$KAVAREF_REPO/commit/$KAVAREF_SHA), like upstream's own builds."
             echo "- Signed with this repo's own key: it installs over earlier builds from here. Switching from or to an official release needs an uninstall (export your settings first)."
             echo
             if [ -n "$PREV" ] && [ "$PREV" != "$SHA" ] && gh api "repos/$UPSTREAM/compare/$PREV...$SHA" > compare.json 2>/dev/null; then
